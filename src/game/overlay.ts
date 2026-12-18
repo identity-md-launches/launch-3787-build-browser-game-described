@@ -1,256 +1,178 @@
-// What is drawn over the view on the kit's HUD canvas: a compass strip, a
-// marker for each place the player has to go, the ring that fills while a
-// brazier is being lit, and the dark and red edges of the screen.
+// What TOW draws over the view on the kit's HUD canvas: brackets on the
+// piece the claw would grab, markers for the furnace and the station, red
+// warnings on debris closing on the station, a tension ring around the aim
+// point, and a red edge when the station is hit.
 //
-// The compass and the markers are laid out three ways: for a wide view, for an
-// upright phone and for a phone on its side. On a phone they keep to the room
-// the kit's own heads-up display leaves (see hudroom.ts).
+// Everything is placed inside the room the kit's own display leaves
+// (hudroom.ts), worked out again from kit.hud.layout() every frame, so it
+// holds on a wide view, an upright phone and a phone on its side.
 import * as THREE from 'three';
 import type { HudLayout } from '../platform/kit/types';
-import { hudRoom } from './hudroom';
+import { hudRoom, keepClear } from './hudroom';
 
-export interface Marker { x: number; y: number; z: number; color: string; urgent?: boolean }
+export type MarkerKind = 'furnace' | 'station' | 'threat' | 'target' | 'held' | 'debris';
+
+export interface Marker { pos: THREE.Vector3; kind: MarkerKind; label: string; size: number }
 
 export interface OverlayState {
   camera: THREE.PerspectiveCamera;
   markers: Marker[];
-  playerX: number;
-  playerZ: number;
-  health: number;
-  /** 1 right after a hit, falling to 0. */
-  hurt: number;
-  /** Where the lighting ring goes and how full it is, or null. */
-  channel: { x: number; y: number; z: number; progress: number } | null;
+  /** Tether tension against its limit, or -1 when nothing is held. */
+  tension: number;
+  /** 0 to 1: how close the tether is to snapping. */
+  strain: number;
+  /** 1 right after the station is hit, falling to 0. */
+  hit: number;
+  /** 0 to 1: station hull left. */
+  hull: number;
   reducedMotion: boolean;
   time: number;
 }
 
-const view = new THREE.Vector3();
-const forward = new THREE.Vector3();
-const FONT = '600 12px system-ui, -apple-system, Segoe UI, sans-serif';
-const placed: number[] = [];
+const COLORS: Record<MarkerKind, string> = {
+  furnace: 'rgba(255, 150, 70, 0.95)',
+  station: 'rgba(130, 230, 170, 0.9)',
+  threat: 'rgba(255, 80, 60, 0.95)',
+  target: 'rgba(120, 225, 255, 0.95)',
+  held: 'rgba(255, 220, 120, 0.95)',
+  debris: 'rgba(225, 232, 245, 0.45)',
+};
+const FONT = '600 13px system-ui, -apple-system, Segoe UI, sans-serif';
+const v = new THREE.Vector3();
 
 export function clearOverlay(canvas: HTMLCanvasElement): void {
   const ctx = canvas.getContext('2d');
   if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
 }
 
-export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, state: OverlayState): void {
+export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, s: OverlayState): void {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
 
-  // Dark corners always; red edges when the casing is failing or was just hit.
-  const corner = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.hypot(w, h) * 0.56);
+  // Edges: a soft dark vignette, and red when the station is hit or failing.
+  const corner = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.4, w / 2, h / 2, Math.hypot(w, h) * 0.58);
   corner.addColorStop(0, 'rgba(0, 0, 0, 0)');
-  corner.addColorStop(1, 'rgba(0, 0, 0, 0.5)');
+  corner.addColorStop(1, 'rgba(0, 0, 0, 0.45)');
   ctx.fillStyle = corner;
   ctx.fillRect(0, 0, w, h);
-  const low = Math.max(0, 0.55 - state.health) / 0.55;
-  const throb = state.reducedMotion ? 0.8 : 0.7 + 0.3 * Math.sin(state.time * 5);
-  const red = Math.min(0.75, low * 0.4 * throb + (state.reducedMotion ? 0 : state.hurt * 0.5));
+  const failing = s.hull < 0.5 ? (s.reducedMotion ? 0.12 : 0.1 + 0.08 * Math.sin(s.time * 4)) : 0;
+  const red = Math.min(0.7, failing + (s.reducedMotion ? 0 : s.hit * 0.55));
   if (red > 0.01) {
-    const edge = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.3, w / 2, h / 2, Math.hypot(w, h) * 0.55);
-    edge.addColorStop(0, 'rgba(190, 30, 20, 0)');
-    edge.addColorStop(1, `rgba(190, 30, 20, ${red.toFixed(3)})`);
+    const edge = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.3, w / 2, h / 2, Math.hypot(w, h) * 0.56);
+    edge.addColorStop(0, 'rgba(200, 30, 20, 0)');
+    edge.addColorStop(1, `rgba(200, 30, 20, ${red.toFixed(3)})`);
     ctx.fillStyle = edge;
     ctx.fillRect(0, 0, w, h);
   }
 
-  const camera = state.camera;
-  camera.getWorldDirection(forward);
-  const heading = Math.atan2(forward.x, -forward.z);
-
-  // Compass strip. Top centre on a wide view. On an upright phone it goes under the objective and the
-  // pause button; on a phone on its side, into the gap between them, or under the objective if that is too small.
   const room = hudRoom(layout);
-  const phone = room.shape !== 'wide';
-  let stripWidth = Math.min(360, w * 0.5);
-  let cx = w / 2;
-  let top = 18;
-  // The part of the view the markers may use.
-  let fieldLeft = 0;
-  let fieldRight = w;
-  let fieldTop = 0;
-  let fieldBottom = h;
-  if (phone) {
-    const gap = room.slot.r - room.slot.l;
-    if (room.shape === 'side' && gap >= 150) {
-      stripWidth = Math.min(360, gap);
-      cx = (room.slot.l + room.slot.r) / 2;
-      top = room.slot.t + 10;
-      fieldTop = room.clear.t;
-    } else {
-      stripWidth = Math.min(360, room.clear.r - room.clear.l);
-      cx = (room.clear.l + room.clear.r) / 2;
-      top = room.clear.t + 10;
-      fieldTop = top + 24;
-    }
-    fieldRight = room.shape === 'side' ? room.clear.r : w;
-    fieldBottom = Math.max(fieldTop + 60, room.clear.b);
-  }
+  const box = room.clear;
+  ctx.save();
+  keepClear(ctx, layout);
   ctx.font = FONT;
-  ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(8, 12, 20, 0.45)';
-  ctx.fillRect(cx - stripWidth / 2, top - 10, stripWidth, 20);
-  const span = Math.PI * 0.6;
-  const onStrip = (bearing: number): number | null => {
-    let rel = bearing - heading;
-    while (rel > Math.PI) rel -= Math.PI * 2;
-    while (rel < -Math.PI) rel += Math.PI * 2;
-    if (Math.abs(rel) > span) return null;
-    return cx + (rel / span) * (stripWidth / 2 - 8);
-  };
-  const letters: Array<[string, number]> = [['N', 0], ['E', Math.PI / 2], ['S', Math.PI], ['W', -Math.PI / 2]];
-  for (const [letter, bearing] of letters) {
-    const x = onStrip(bearing);
-    if (x === null) continue;
-    ctx.fillStyle = letter === 'N' ? 'rgba(255, 230, 190, 0.95)' : 'rgba(210, 220, 240, 0.6)';
-    ctx.fillText(letter, x, top);
+  ctx.lineWidth = 2;
+
+  // Tension ring around the aim point.
+  const cx = w / 2;
+  const cy = h / 2;
+  if (s.tension >= 0) {
+    const r = 34;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, Math.PI * 0.75, Math.PI * 2.25);
+    ctx.stroke();
+    const t = Math.min(1.25, s.tension);
+    const col = t < 0.7 ? 'rgba(120, 225, 255, 0.95)' : t < 1 ? 'rgba(255, 210, 90, 0.95)' : 'rgba(255, 80, 60, 0.95)';
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, Math.PI * 0.75, Math.PI * 0.75 + Math.PI * 1.5 * Math.min(1, t));
+    ctx.stroke();
+    if (s.strain > 0.02) {
+      ctx.strokeStyle = 'rgba(255, 80, 60, 0.9)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 7, Math.PI * 0.75, Math.PI * 0.75 + Math.PI * 1.5 * Math.min(1, s.strain));
+      ctx.stroke();
+    }
+    ctx.lineWidth = 2;
   }
-  for (let tick = 0; tick < 8; tick += 1) {
-    const x = onStrip((tick / 8) * Math.PI * 2 + Math.PI / 8);
-    if (x === null) continue;
-    ctx.fillStyle = 'rgba(210, 220, 240, 0.3)';
-    ctx.fillRect(x - 0.5, top - 4, 1, 8);
-  }
-  ctx.fillStyle = 'rgba(255, 230, 190, 0.9)';
-  ctx.beginPath();
-  ctx.moveTo(cx, top + 15);
-  ctx.lineTo(cx - 5, top + 21);
-  ctx.lineTo(cx + 5, top + 21);
-  ctx.closePath();
-  ctx.fill();
 
   // Markers.
-  const margin = phone ? 34 : 46;
-  placed.length = 0;
-  const tanHalf = Math.tan((camera.fov * Math.PI) / 360);
-  if (phone) {
-    // On a narrow view the arrows at the edges also step clear of the markers in view: note where those are first.
-    for (const marker of state.markers) {
-      if (Math.hypot(marker.x - state.playerX, marker.z - state.playerZ) < 6) continue;
-      view.set(marker.x, marker.y, marker.z).applyMatrix4(camera.matrixWorldInverse);
-      if (view.z >= -0.1) continue;
-      const qx = w / 2 + (view.x / (-view.z * tanHalf * camera.aspect)) * (w / 2);
-      const qy = h / 2 - (view.y / (-view.z * tanHalf)) * (h / 2);
-      if (qx > fieldLeft + margin && qx < fieldRight - margin && qy > fieldTop + 12 && qy < fieldBottom - 26) placed.push(qx, qy + 9, 24, 16);
-    }
-  }
-  /** Whether a box that size, centred there, would touch anything already placed. */
-  const taken = (x: number, y: number, halfWide: number, halfTall: number): boolean => {
-    for (let i = 0; i < placed.length; i += 4) if (Math.abs(placed[i] - x) < placed[i + 2] + halfWide && Math.abs(placed[i + 1] - y) < placed[i + 3] + halfTall) return true;
-    return false;
-  };
-  for (const marker of state.markers) {
-    const distance = Math.hypot(marker.x - state.playerX, marker.z - state.playerZ);
-    const bearing = Math.atan2(marker.x - camera.position.x, -(marker.z - camera.position.z));
-    const pip = onStrip(bearing);
-    ctx.fillStyle = marker.color;
-    if (pip !== null) {
-      ctx.beginPath();
-      ctx.arc(pip, top + 6, 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    view.set(marker.x, marker.y, marker.z).applyMatrix4(camera.matrixWorldInverse);
-    const depth = -view.z;
-    let sx = 0;
-    let sy = 0;
-    let inside = false;
-    if (depth > 0.1) {
-      sx = w / 2 + (view.x / (depth * tanHalf * camera.aspect)) * (w / 2);
-      sy = h / 2 - (view.y / (depth * tanHalf)) * (h / 2);
-      inside = phone
-        ? sx > fieldLeft + margin && sx < fieldRight - margin && sy > fieldTop + 12 && sy < fieldBottom - 26
-        : sx > margin && sx < w - margin && sy > margin + 30 && sy < h - margin;
-    }
-    if (distance < 6) continue;
-    const pulse = marker.urgent && !state.reducedMotion ? 1 + 0.15 * Math.sin(state.time * 6) : 1;
+  const pad = 22;
+  for (const m of s.markers) {
+    v.copy(m.pos).project(s.camera);
+    const behind = v.z > 1;
+    let x = (v.x * 0.5 + 0.5) * w;
+    let y = (-v.y * 0.5 + 0.5) * h;
+    if (behind) { x = w - x; y = h - y; }
+    const inside = !behind && x > box.l + pad && x < box.r - pad && y > box.t + pad && y < box.b - pad;
+    const color = COLORS[m.kind];
+    const urgent = m.kind === 'threat';
+    const pulse = urgent && !s.reducedMotion ? 0.75 + 0.25 * Math.sin(s.time * 10) : 1;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.globalAlpha = pulse;
     if (inside) {
-      const size = 6 * pulse;
-      ctx.globalAlpha = Math.min(1, 0.35 + distance / 40);
-      ctx.beginPath();
-      ctx.moveTo(sx, sy - size);
-      ctx.lineTo(sx + size, sy);
-      ctx.lineTo(sx, sy + size);
-      ctx.lineTo(sx - size, sy);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = 'rgba(240, 236, 226, 0.9)';
-      ctx.fillText(`${Math.round(distance)} m`, sx, sy + size + 11);
-      ctx.globalAlpha = 1;
-    } else {
-      // Off screen: an arrow on the edge, pointing the way.
-      let dx = view.x;
-      let dy = -view.y;
-      // Behind the camera: send the arrow to the bottom edge, on the side to turn towards.
-      if (depth <= 0.1) { dy = Math.abs(dy) + Math.abs(view.z) * 0.5 + 0.001; if (Math.abs(dx) < 0.001) dx = 0.001; }
-      const angle = Math.atan2(dy, dx);
-      const rx = phone ? (fieldRight - fieldLeft) / 2 - margin : w / 2 - margin;
-      const ry = phone ? Math.max(20, (fieldBottom - fieldTop) / 2 - 18) : h / 2 - margin - 10;
-      const scale = 1 / Math.max(Math.abs(Math.cos(angle)) / rx, Math.abs(Math.sin(angle)) / ry);
-      let ex = (phone ? (fieldLeft + fieldRight) / 2 : w / 2) + Math.cos(angle) * scale;
-      // Kept above the meters and counters along the bottom.
-      let ey = phone ? (fieldTop + fieldBottom) / 2 + Math.sin(angle) * scale : Math.min(h - 124, h / 2 + 10 + Math.sin(angle) * scale);
-      // On a tablet, where the kit shows its action buttons on a wide view: not under them.
-      if (!phone && room.touch && ex > room.buttons.l - 30 && ey > room.buttons.t - 24 && ey < room.buttons.b + 24) ex = room.buttons.l - 30;
-      const words = `${Math.round(distance)} m`;
-      const wordsX = ex - Math.cos(angle) * 26;
-      const wordsDown = -Math.sin(angle) * 20;
-      let worded = true;
-      if (phone) {
-        // On a narrow view an arrow and its distance take the nearest free row on their edge, instead of sitting on
-        // another arrow or on a marker in view. With no row free the arrow goes without its distance.
-        const half = ctx.measureText(words).width / 2 + 3;
-        worded = false;
-        for (let step = 0; step < 28 && !worded; step += 1) {
-          for (const sign of step === 0 ? [1] : [1, -1]) {
-            const y = ey + sign * step * 8;
-            if (y < fieldTop + 10 || y > fieldBottom - 10) continue;
-            if (taken(ex, y, 13, 10) || taken(wordsX, y + wordsDown, half, 9)) continue;
-            ey = y;
-            worded = true;
-            break;
-          }
+      // Projected size from the piece's radius.
+      v.copy(m.pos);
+      const dist = v.distanceTo(s.camera.position);
+      const px = Math.max(m.kind === 'debris' ? 7 : 12, Math.min(90, (m.size / Math.max(dist, 1)) * (h / (2 * Math.tan((s.camera.fov * Math.PI) / 360)))));
+      if (m.kind === 'furnace' || m.kind === 'station') {
+        ctx.beginPath();
+        ctx.moveTo(x, y - 9); ctx.lineTo(x + 7, y); ctx.lineTo(x, y + 9); ctx.lineTo(x - 7, y); ctx.closePath();
+        ctx.stroke();
+      } else {
+        const k = px * 0.35;
+        const corners: Array<[number, number]> = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+        for (const [sx, sy] of corners) {
+          ctx.beginPath();
+          ctx.moveTo(x + sx * px, y + sy * px - sy * k);
+          ctx.lineTo(x + sx * px, y + sy * px);
+          ctx.lineTo(x + sx * px - sx * k, y + sy * px);
+          ctx.stroke();
         }
-        if (worded) placed.push(ex, ey, 13, 10, wordsX, ey + wordsDown, half, 9);
       }
+      if (m.label) {
+        ctx.textAlign = 'center';
+        const ly = m.kind === 'furnace' || m.kind === 'station' ? y + 22 : y + px + 14;
+        ctx.fillStyle = 'rgba(4, 8, 16, 0.55)';
+        const tw = ctx.measureText(m.label).width + 10;
+        ctx.fillRect(x - tw / 2, ly - 9, tw, 18);
+        ctx.fillStyle = color;
+        ctx.fillText(m.label, x, ly);
+      }
+    } else if (m.kind !== 'target' && m.kind !== 'held' && m.kind !== 'debris') {
+      // Off screen: an arrow on the edge of the room, pointing the way.
+      const dx = x - cx;
+      const dy = y - cy;
+      const len = Math.hypot(dx, dy) || 1;
+      const ux = dx / len;
+      const uy = dy / len;
+      const hx = ux > 0 ? (box.r - pad - cx) / ux : ux < 0 ? (box.l + pad - cx) / ux : Infinity;
+      const hy = uy > 0 ? (box.b - pad - cy) / uy : uy < 0 ? (box.t + pad - cy) / uy : Infinity;
+      const reach = Math.max(0, Math.min(hx, hy));
+      const ax = cx + ux * reach;
+      const ay = cy + uy * reach;
       ctx.save();
-      ctx.translate(ex, ey);
-      ctx.rotate(angle);
+      ctx.translate(ax, ay);
+      ctx.rotate(Math.atan2(uy, ux));
       ctx.beginPath();
-      ctx.moveTo(11 * pulse, 0);
-      ctx.lineTo(-6, -7 * pulse);
-      ctx.lineTo(-2, 0);
-      ctx.lineTo(-6, 7 * pulse);
-      ctx.closePath();
+      ctx.moveTo(10, 0); ctx.lineTo(-6, -8); ctx.lineTo(-2, 0); ctx.lineTo(-6, 8); ctx.closePath();
       ctx.fill();
       ctx.restore();
-      ctx.fillStyle = 'rgba(240, 236, 226, 0.85)';
-      if (worded) ctx.fillText(words, wordsX, ey + wordsDown);
+      if (m.kind !== 'threat' && m.label) {
+        ctx.textAlign = ux > 0.3 ? 'right' : ux < -0.3 ? 'left' : 'center';
+        const tx = ax - ux * 18;
+        const ty = ay - uy * 18 + (Math.abs(uy) < 0.5 ? 0 : 0);
+        ctx.fillText(m.label, tx, ty);
+      }
     }
+    ctx.globalAlpha = 1;
   }
-
-  // The ring that fills while lighting.
-  if (state.channel) {
-    view.set(state.channel.x, state.channel.y, state.channel.z).applyMatrix4(camera.matrixWorldInverse);
-    const depth = -view.z;
-    if (depth > 0.1) {
-      const sx = w / 2 + (view.x / (depth * tanHalf * camera.aspect)) * (w / 2);
-      const sy = h / 2 - (view.y / (depth * tanHalf)) * (h / 2);
-      ctx.lineWidth = 5;
-      ctx.lineCap = 'round';
-      ctx.strokeStyle = 'rgba(10, 14, 22, 0.6)';
-      ctx.beginPath();
-      ctx.arc(sx, sy, 20, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.strokeStyle = 'rgba(255, 190, 110, 0.95)';
-      ctx.beginPath();
-      ctx.arc(sx, sy, 20, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, state.channel.progress));
-      ctx.stroke();
-    }
-  }
+  ctx.restore();
 }
