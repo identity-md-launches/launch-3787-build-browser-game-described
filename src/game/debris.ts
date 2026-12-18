@@ -305,8 +305,9 @@ export function createDebris(kit: Kit, scene: THREE.Scene, particles: Particles)
             p.pos.addScaledVector(scratch, reach - dt2);
           }
         }
-        // Out of the working space: gone.
-        if (ds > ARENA + 50 || p.pos.z < -90) {
+        // Out of the working space: gone. A held piece is never culled mid-tow:
+        // it stays in the tug's hands until released, burned or destroyed.
+        if (!p.held && (ds > ARENA + 50 || p.pos.z < -90)) {
           if (p.handled) events.flungClear(p);
           remove(p);
         }

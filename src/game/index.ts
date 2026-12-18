@@ -50,7 +50,7 @@ const WHIP_TENSION = 0.72;
 const WHIP_BOOST = 1.55;
 const FLARE_TARGETS = 3;
 const FLARE_REACH = 80;
-const LESSON_LIMIT = 45;
+const LESSON_LIMIT = 16;
 
 type LevelId = 'standard' | 'calm' | 'severe';
 interface Level {
@@ -798,7 +798,7 @@ function setup(kit: Kit): Game {
       if (fromStation > 30) markers.push({ pos: world.station.position, kind: 'station', label: 'Station', size: 8 });
       if (candidate && candidate.kind === 'mine') markers.push({ pos: candidate.pos, kind: 'zap', label: 'Mine: shorts tether', size: candidate.radius });
       else if (candidate) markers.push({ pos: candidate.pos, kind: 'target', label: 'Grapple', size: candidate.radius });
-      if (lessonPiece && lesson === 'grab' && candidate !== lessonPiece) markers.push({ pos: lessonPiece.pos, kind: 'held', label: 'Grapple this', size: lessonPiece.radius });
+      if (lessonPiece && lesson !== 'done' && !held && candidate !== lessonPiece) markers.push({ pos: lessonPiece.pos, kind: 'held', label: 'Grapple this', size: lessonPiece.radius });
       if (held) markers.push({ pos: held.pos, kind: 'held', label: '', size: held.radius });
 
       // Progress never goes down.
@@ -824,7 +824,7 @@ function setup(kit: Kit): Game {
 
       const hud = kit.hud;
       if (phase === 'outro') hud.objective('The supply ship is docking');
-      else if (lesson === 'grab') hud.objective(`Aim at the marked scrap and ${hint(input, 'grab')} to grapple it`);
+      else if (lesson === 'grab') hud.objective(`Aim at the marked scrap and ${hint(input, 'grab')}`);
       else if (lesson === 'deliver') hud.objective(held ? `Tow it into the furnace glow, or aim at the furnace and ${hint(input, 'sling')}` : `Grapple the scrap again and take it to the furnace`);
       else if (storm.surging) hud.objective(`Heart of the storm: burn ${quota - burned} more to clear the lane`);
       else hud.objective(`Burn debris in the furnace to clear the lane: ${burned} of ${quota}`);
@@ -841,17 +841,17 @@ function setup(kit: Kit): Game {
         reducedMotion: kit.reducedMotion, time: clock,
       });
 
-      // How the run ends.
-      if (phase === 'outro') {
+      // How the run ends. A third hit always loses, even on the same frame the last piece burns.
+      if (phase !== 'over' && hits >= MAX_HITS) {
+        sound.play('lose');
+        particles.burst(0, 0, 0, 200, 22, 2.5, 2, 2.6, 1.0, 0.3);
+        finish(false);
+      } else if (phase === 'outro') {
         outro += dt;
         if (outro >= 5) {
           score += Math.round((500 * (1 - hits / MAX_HITS) + 300 + Math.max(0, 480 - time) * 2) * pace);
           finish(true);
         }
-      } else if (phase === 'play' && hits >= MAX_HITS) {
-        sound.play('lose');
-        particles.burst(0, 0, 0, 200, 22, 2.5, 2, 2.6, 1.0, 0.3);
-        finish(false);
       }
     },
     idle(dt: number) {

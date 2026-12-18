@@ -180,7 +180,9 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, s: Ove
       }
       if (m.label) {
         ctx.textAlign = 'center';
-        const ly = m.kind === 'furnace' || m.kind === 'station' ? y + 22 : y + px + 14;
+        const below = y + px + 14;
+        // Keep a grapple prompt off the kit's crosshair dot at the centre of the view.
+        const ly = m.kind === 'furnace' || m.kind === 'station' ? y + 22 : m.kind !== 'debris' && Math.abs(below - h / 2) < 14 && Math.abs(x - w / 2) < 60 ? y - px - 14 : below;
         ctx.fillStyle = 'rgba(4, 8, 16, 0.55)';
         const tw = ctx.measureText(m.label).width + 10;
         ctx.fillRect(x - tw / 2, ly - 9, tw, 18);
