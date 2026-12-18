@@ -3,7 +3,7 @@
 // tug's thrusters, the tether's creak under strain, and each effect.
 import type { Kit } from '../platform/kit/types';
 
-export type SoundName = 'fire' | 'latch' | 'miss' | 'release' | 'sling' | 'burn' | 'impact' | 'bump' | 'snap' | 'alarm' | 'front' | 'boost' | 'vent' | 'refuel' | 'empty' | 'win' | 'lose';
+export type SoundName = 'fire' | 'latch' | 'miss' | 'release' | 'sling' | 'burn' | 'impact' | 'bump' | 'snap' | 'alarm' | 'front' | 'boost' | 'vent' | 'refuel' | 'empty' | 'win' | 'lose' | 'zap' | 'blast' | 'whip' | 'flare' | 'charged' | 'surge' | 'mine';
 
 export interface SoundState {
   /** 0 to 1: thruster push. */
@@ -212,6 +212,17 @@ export function createSound(kit: Kit): Sound {
         case 'boost': noise('lowpass', 3000, 300, 0.35, 0.01, 0.7); tone('sine', 80, 160, 0.2, 0.02, 0.5); break;
         case 'vent': noise('highpass', 2500, 5000, 0.12, 0.02, 0.6); break;
         case 'refuel': tone('sine', note(24), note(24), 0.05, 0.01, 0.3, t, true); tone('sine', note(31), note(31), 0.04, 0.01, 0.3, t + 0.08); break;
+        case 'zap': tone('square', 2400, 180, 0.07, 0.002, 0.35, t, false); noise('highpass', 6000, 3000, 0.25, 0.002, 0.3, 3); tone('sawtooth', 60, 50, 0.1, 0.01, 0.4); break;
+        case 'blast': noise('lowpass', 4000, 80, 0.9, 0.004, 1.6); tone('sine', 140, 30, 0.55, 0.004, 1.1); tone('sawtooth', 1800, 90, 0.08, 0.004, 0.7); break;
+        case 'whip': noise('bandpass', 900, 5200, 0.45, 0.02, 0.3, 3); tone('sawtooth', 220, 880, 0.09, 0.02, 0.3); tone('triangle', note(31), note(31), 0.06, 0.01, 0.5, t + 0.12); break;
+        case 'flare':
+          noise('bandpass', 300, 3000, 0.5, 0.05, 0.9, 1.2);
+          tone('sawtooth', 70, 420, 0.16, 0.05, 0.8);
+          tone('sine', note(24), note(36), 0.1, 0.02, 0.9);
+          break;
+        case 'charged': [0, 4, 7, 12].forEach((n, i) => tone('triangle', note(n + 24), note(n + 24), 0.06, 0.01, 0.4, t + i * 0.07)); break;
+        case 'surge': tone('sawtooth', 55, 52, 0.18, 0.6, 2.6); tone('sawtooth', 82.5, 78, 0.12, 0.6, 2.6); tone('square', 110, 98, 0.05, 0.8, 2.2); noise('bandpass', 200, 2400, 0.3, 1.0, 1.8, 1); break;
+        case 'mine': tone('sine', 1320, 1320, 0.05, 0.005, 0.1, t, false); tone('sine', 1320, 1320, 0.05, 0.005, 0.1, t + 0.16, false); tone('sine', 1760, 1760, 0.05, 0.005, 0.18, t + 0.32, false); break;
         case 'empty': tone('square', 150, 120, 0.05, 0.01, 0.2, t, false); break;
         case 'win': [0, 7, 12, 16, 19, 24].forEach((n, i) => tone('triangle', note(n + 12), note(n + 12), 0.12, 0.02, 1.4, t + i * 0.14)); break;
         case 'lose': [12, 8, 5, 0, -5].forEach((n, i) => tone('sawtooth', note(n), note(n) * 0.98, 0.07, 0.04, 1.0, t + i * 0.22)); noise('lowpass', 800, 60, 0.6, 0.01, 2.5); break;

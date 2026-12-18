@@ -10,7 +10,7 @@ import * as THREE from 'three';
 import type { HudLayout } from '../platform/kit/types';
 import { hudRoom, keepClear } from './hudroom';
 
-export type MarkerKind = 'furnace' | 'station' | 'threat' | 'target' | 'held' | 'debris';
+export type MarkerKind = 'furnace' | 'station' | 'threat' | 'target' | 'held' | 'debris' | 'mine' | 'zap';
 
 export interface Marker { pos: THREE.Vector3; kind: MarkerKind; label: string; size: number }
 
@@ -25,6 +25,12 @@ export interface OverlayState {
   hit: number;
   /** 0 to 1: station hull left. */
   hull: number;
+  /** 0 to 1: how full the furnace flare is. 1 is ready. */
+  charge: number;
+  /** 1 right after a flare or a mine blast, falling to 0: a bright wash over the view. */
+  flash: number;
+  /** 0 to 1: the heart of the storm, a purple edge on the view. */
+  surge: number;
   reducedMotion: boolean;
   time: number;
 }
@@ -36,6 +42,8 @@ const COLORS: Record<MarkerKind, string> = {
   target: 'rgba(120, 225, 255, 0.95)',
   held: 'rgba(255, 220, 120, 0.95)',
   debris: 'rgba(225, 232, 245, 0.45)',
+  mine: 'rgba(255, 90, 220, 0.95)',
+  zap: 'rgba(255, 90, 220, 0.95)',
 };
 const FONT = '600 13px system-ui, -apple-system, Segoe UI, sans-serif';
 const v = new THREE.Vector3();
@@ -64,6 +72,18 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, s: Ove
     const edge = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.3, w / 2, h / 2, Math.hypot(w, h) * 0.56);
     edge.addColorStop(0, 'rgba(200, 30, 20, 0)');
     edge.addColorStop(1, `rgba(200, 30, 20, ${red.toFixed(3)})`);
+    ctx.fillStyle = edge;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  if (!s.reducedMotion && s.flash > 0.01) {
+    ctx.fillStyle = `rgba(255, 200, 150, ${(s.flash * 0.22).toFixed(3)})`;
+    ctx.fillRect(0, 0, w, h);
+  }
+  if (s.surge > 0.01) {
+    const edge = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.35, w / 2, h / 2, Math.hypot(w, h) * 0.6);
+    edge.addColorStop(0, 'rgba(150, 40, 200, 0)');
+    edge.addColorStop(1, `rgba(150, 40, 200, ${(s.surge * (s.reducedMotion ? 0.2 : 0.16 + 0.06 * Math.sin(s.time * 2))).toFixed(3)})`);
     ctx.fillStyle = edge;
     ctx.fillRect(0, 0, w, h);
   }
@@ -102,6 +122,18 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, s: Ove
     ctx.lineWidth = 2;
   }
 
+  // Flare ready: a small orange diamond under the aim point.
+  if (s.charge >= 1) {
+    const by = cy + 52;
+    const glow = s.reducedMotion ? 1 : 0.7 + 0.3 * Math.sin(s.time * 6);
+    ctx.globalAlpha = glow;
+    ctx.fillStyle = 'rgba(255, 150, 70, 0.95)';
+    ctx.beginPath();
+    ctx.moveTo(cx, by - 6); ctx.lineTo(cx + 6, by); ctx.lineTo(cx, by + 6); ctx.lineTo(cx - 6, by); ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
   // Markers.
   const pad = 22;
   for (const m of s.markers) {
@@ -112,7 +144,7 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, s: Ove
     if (behind) { x = w - x; y = h - y; }
     const inside = !behind && x > box.l + pad && x < box.r - pad && y > box.t + pad && y < box.b - pad;
     const color = COLORS[m.kind];
-    const urgent = m.kind === 'threat';
+    const urgent = m.kind === 'threat' || m.kind === 'mine' || m.kind === 'zap';
     const pulse = urgent && !s.reducedMotion ? 0.75 + 0.25 * Math.sin(s.time * 10) : 1;
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
@@ -125,6 +157,15 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, s: Ove
       if (m.kind === 'furnace' || m.kind === 'station') {
         ctx.beginPath();
         ctx.moveTo(x, y - 9); ctx.lineTo(x + 7, y); ctx.lineTo(x, y + 9); ctx.lineTo(x - 7, y); ctx.closePath();
+        ctx.stroke();
+      } else if (m.kind === 'mine' || m.kind === 'zap') {
+        // Mines: a ring with a cross, so they never read as something to grab.
+        ctx.beginPath();
+        ctx.arc(x, y, px, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x - px * 0.6, y - px * 0.6); ctx.lineTo(x + px * 0.6, y + px * 0.6);
+        ctx.moveTo(x + px * 0.6, y - px * 0.6); ctx.lineTo(x - px * 0.6, y + px * 0.6);
         ctx.stroke();
       } else {
         const k = px * 0.35;
@@ -146,7 +187,7 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, s: Ove
         ctx.fillStyle = color;
         ctx.fillText(m.label, x, ly);
       }
-    } else if (m.kind !== 'target' && m.kind !== 'held' && m.kind !== 'debris') {
+    } else if (m.kind !== 'target' && m.kind !== 'held' && m.kind !== 'debris' && m.kind !== 'zap') {
       // Off screen: an arrow on the edge of the room, pointing the way.
       const dx = x - cx;
       const dy = y - cy;
@@ -165,7 +206,7 @@ export function drawOverlay(canvas: HTMLCanvasElement, layout: HudLayout, s: Ove
       ctx.moveTo(10, 0); ctx.lineTo(-6, -8); ctx.lineTo(-2, 0); ctx.lineTo(-6, 8); ctx.closePath();
       ctx.fill();
       ctx.restore();
-      if (m.kind !== 'threat' && m.label) {
+      if (m.kind !== 'threat' && m.kind !== 'mine' && m.label) {
         ctx.textAlign = ux > 0.3 ? 'right' : ux < -0.3 ? 'left' : 'center';
         const tx = ax - ux * 18;
         const ty = ay - uy * 18 + (Math.abs(uy) < 0.5 ? 0 : 0);

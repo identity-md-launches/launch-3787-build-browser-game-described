@@ -2,12 +2,20 @@
 // the furnace satellite before it hits the station. Burn enough to clear the
 // supply lane and the supply ship comes in. Three hits and the station is lost.
 //
+// Three systems feed each other. Burning debris refuels the tug and charges
+// the furnace flare. A whip sling (throwing while the tether is near its limit)
+// flies faster and scores more, but risks a snap. Ion mines cannot be towed:
+// they are cleared by throwing debris into them, by the flare, or by luring
+// them into the furnace, and their blasts scatter everything nearby.
+// The run: a single piece teaches the grapple, the storm builds in fronts,
+// the heart of the storm breaks at three quarters, then the supply ship docks.
+//
 // This file is the rules of the run. The place is in world.ts, the tug in
 // tug.ts, the junk in debris.ts, how the storm builds in storm.ts, sound in
 // audio.ts, textures in textures.ts and the HUD drawing in overlay.ts.
 //
-// The game has no items: items.json is an empty list, nothing asks kit.owns,
-// and there is no resume() and no preview.
+// The game has no items: items.json is an empty list and every player has
+// everything the game offers.
 import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -15,10 +23,10 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import type { Game, GameDefinition, InputState, Kit, RunOptions } from '../platform/kit/types';
 import { createSound } from './audio';
-import { createDebris, type DebrisEvents, type Piece, type TugBody } from './debris';
+import { BLAST_RADIUS, createDebris, type DebrisEvents, type Piece, type TugBody } from './debris';
 import { clearOverlay, drawOverlay, type Marker } from './overlay';
 import { createParticles } from './particles';
-import { createStorm } from './storm';
+import { createStorm, type StormRules } from './storm';
 import { buildTug } from './tug';
 import { ARENA, buildWorld, FURNACE, STATION_RADIUS } from './world';
 
@@ -38,10 +46,33 @@ const SLING_COST = 0.04;
 const MAX_HITS = 3;
 const DOCK_RANGE = 16;
 const START = new THREE.Vector3(0, 4, 30);
+const WHIP_TENSION = 0.72;
+const WHIP_BOOST = 1.55;
+const FLARE_TARGETS = 3;
+const FLARE_REACH = 80;
+const LESSON_LIMIT = 45;
+
+type LevelId = 'standard' | 'calm' | 'severe';
+interface Level {
+  name: string;
+  pace: number;
+  quota: number;
+  /** Flare charge per unit of mass burned. */
+  charge: number;
+  storm: StormRules;
+}
+const LEVELS: Record<LevelId, Level> = {
+  calm: { name: 'Calm', pace: 0.8, quota: 20, charge: 0.2, storm: { pace: 0.8, mineAt: 110, mineGap: 50, cap: 14 } },
+  standard: { name: 'Rough', pace: 1, quota: 24, charge: 0.15, storm: { pace: 1, mineAt: 75, mineGap: 38, cap: 18 } },
+  severe: { name: 'Wild', pace: 1.25, quota: 30, charge: 0.13, storm: { pace: 1.25, mineAt: 45, mineGap: 26, cap: 22 } },
+};
+const levelOf = (id: string | undefined): LevelId => (id === 'calm' ? 'calm' : id === 'severe' || id === 'hard' ? 'severe' : 'standard');
 
 const UP = new THREE.Vector3(0, 1, 0);
 
 type Phase = 'play' | 'outro' | 'over';
+type Lesson = 'grab' | 'deliver' | 'done';
+interface Beam { mesh: THREE.Mesh; material: THREE.MeshBasicMaterial; life: number }
 
 function setup(kit: Kit): Game {
   const scene = new THREE.Scene();
@@ -63,6 +94,27 @@ function setup(kit: Kit): Game {
   const cable = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 1, 6, 1).translate(0, 0.5, 0), cableMaterial);
   cable.visible = false;
   scene.add(cable);
+
+  // One moving light for blasts, flares and whip throws, so the scene itself lights up on each.
+  const burstLight = new THREE.PointLight(0xffa060, 0, 70, 1.6);
+  scene.add(burstLight);
+  let burstPower = 0;
+  const lightUp = (at: THREE.Vector3, color: number, power: number): void => {
+    burstLight.position.copy(at);
+    burstLight.color.setHex(color);
+    burstPower = Math.max(burstPower * 0.5, power);
+  };
+
+  // Flare beams: white-hot lances from the furnace to whatever it burns.
+  const beamGeometry = new THREE.CylinderGeometry(0.45, 0.45, 1, 8, 1, true).translate(0, 0.5, 0);
+  const beams: Beam[] = [];
+  for (let i = 0; i < FLARE_TARGETS; i += 1) {
+    const material = new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 1.5, 0.5), transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+    const mesh = new THREE.Mesh(beamGeometry, material);
+    mesh.visible = false;
+    scene.add(mesh);
+    beams.push({ mesh, material, life: 0 });
+  }
 
   // ---- the run -------------------------------------------------------------
   const body: TugBody = { pos: START.clone(), vel: new THREE.Vector3(), radius: 1.6, mass: TUG_MASS };
@@ -88,7 +140,8 @@ function setup(kit: Kit): Game {
   let started = false;
   let pace = 1;
   let quota = 25;
-  let hard = false;
+  let level: Level = LEVELS.standard;
+  let levelId: LevelId = 'standard';
   let time = 0;
   let clock = 0;
   let score = 0;
@@ -114,13 +167,29 @@ function setup(kit: Kit): Game {
   let alarmSaidAt = -10;
   let touchedOnce = false;
   let candidate: Piece | null = null;
+  let lesson: Lesson = 'grab';
+  let lessonPiece: Piece | null = null;
+  let lessonTime = 0;
+  let charge = 0;
+  let flash = 0;
+  let surge = 0;
+  let whips = 0;
+  let minesCleared = 0;
+  let flares = 0;
+  let zapSaid = false;
+  let mineSaid = false;
+  let whipSaid = false;
+  let flareSaidAt = -10;
+  let grabs = 0;
+  let lastDevice: InputState['device'] = 'keyboard';
 
   const hint = (input: InputState, action: 'grab' | 'sling' | 'reel' | 'boost'): string => {
     if (input.device === 'touch') return action === 'grab' ? 'tap Grapple' : action === 'sling' ? 'tap Sling' : action === 'reel' ? 'hold Reel' : 'tap Boost';
     if (input.device === 'gamepad') return action === 'grab' ? 'pull the right trigger' : action === 'sling' ? 'pull the left trigger' : action === 'reel' ? 'hold A' : 'press B';
     return action === 'grab' ? 'click or press F' : action === 'sling' ? 'right-click or press G' : action === 'reel' ? 'hold Space' : 'press Shift';
   };
-  const bestKey = (): string => (hard ? 'bestHard' : 'best');
+  const flareHint = (): string => (lastDevice === 'touch' ? 'tap Flare' : lastDevice === 'gamepad' ? 'press X' : 'press E');
+  const bestKey = (): string => (levelId === 'standard' ? 'best' : levelId === 'severe' ? 'bestHard' : 'bestCalm');
   const clock2 = (s: number): string => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
   const release = (): void => {
@@ -133,6 +202,76 @@ function setup(kit: Kit): Game {
     tension = 0;
   };
 
+  /** The lesson's piece: one slow scrap right in front of the tug. */
+  const spawnLesson = (): void => {
+    forward.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+    scratch.copy(body.pos).addScaledVector(forward, 20).add(new THREE.Vector3(0, 1, 0));
+    along.set(Math.cos(yaw), 0, -Math.sin(yaw)).multiplyScalar(0.35);
+    debris.spawn('scrap', scratch, along);
+    lessonPiece = debris.pieces[debris.pieces.length - 1] ?? null;
+  };
+
+  const addCharge = (amount: number): void => {
+    if (charge >= 1) return;
+    charge = Math.min(1, charge + amount);
+    if (charge >= 1) {
+      sound.play('charged');
+      world.furnaceFlare();
+      if (flares === 0) kit.hud.say(`Furnace flare ready. ${flareHint()} to burn up to three threats near the station.`, 5);
+      else kit.hud.say(`Flare ready: ${flareHint()}.`, 2.5);
+    }
+  };
+
+  /** The flare: the furnace lances the threats closest to the station, mines near the tug included. */
+  const fireFlare = (): void => {
+    if (charge < 1) {
+      sound.play('empty');
+      if (time - flareSaidAt > 6) { flareSaidAt = time; kit.hud.say(`Flare ${Math.round(charge * 100)}% charged. Burn debris to fill it.`, 2.5); }
+      return;
+    }
+    const picks: Array<{ p: Piece; d: number }> = [];
+    for (const p of debris.pieces) {
+      if (p.held || !p.alive) continue;
+      const toStation = p.pos.length();
+      const toTug = p.pos.distanceTo(body.pos);
+      const inbound = p.vel.dot(p.pos) < 0;
+      if (toStation < FLARE_REACH && (inbound || p.kind === 'mine')) picks.push({ p, d: toStation });
+      else if (p.kind === 'mine' && toTug < 40) picks.push({ p, d: toTug + 20 });
+    }
+    if (picks.length === 0) {
+      sound.play('miss');
+      kit.hud.say('Nothing near the station to flare. The charge is kept.', 2.5);
+      return;
+    }
+    picks.sort((a, b) => a.d - b.d);
+    charge = 0;
+    flares += 1;
+    flash = 1;
+    shakeBy(0.35);
+    sound.play('flare');
+    world.furnaceFlare();
+    lightUp(FURNACE, 0xffa050, 900);
+    particles.burst(FURNACE.x, FURNACE.y, FURNACE.z, 120, 18, 1.2, 1.8, 3, 1.4, 0.5);
+    let n = 0;
+    for (const { p } of picks) {
+      if (n >= FLARE_TARGETS) break;
+      const beam = beams[n];
+      along.copy(p.pos).sub(FURNACE);
+      const len = along.length();
+      beam.mesh.position.copy(FURNACE);
+      beam.mesh.quaternion.setFromUnitVectors(UP, along.normalize());
+      beam.mesh.scale.set(1, len, 1);
+      beam.life = 1;
+      beam.mesh.visible = true;
+      particles.burst(p.pos.x, p.pos.y, p.pos.z, 70, 12, 0.9, 1.3, 3, 1.3, 0.4);
+      if (p.kind === 'mine') minesCleared += 1;
+      score += Math.round(40 * level.pace);
+      debris.destroy(p);
+      n += 1;
+    }
+    kit.hud.say(n === 1 ? 'Flare! One threat vaporised.' : `Flare! ${n} threats vaporised.`, 2.2);
+  };
+
   const shakeBy = (amount: number): void => { if (!kit.reducedMotion) shake = Math.max(shake, amount); };
 
   const events: DebrisEvents = {
@@ -142,12 +281,13 @@ function setup(kit: Kit): Game {
       particles.burst(p.pos.x, p.pos.y, p.pos.z, 40, 6, 3, 2.4, 0.4, 0.4, 0.45);
       sound.play('impact');
       if (phase !== 'play') return;
+      if (p === lessonPiece) lessonPiece = null;
       hits += 1;
       hitFlash = 1;
       world.stationHit(hits);
       shakeBy(0.9);
       const left = MAX_HITS - hits;
-      if (left > 0) kit.hud.say(left === 1 ? 'The station is hit. One more and it is lost.' : `The station is hit. It can take ${left} more.`, 4);
+      if (left > 0) kit.hud.say(`${p.kind === 'mine' ? 'A mine reached the station.' : 'The station is hit.'} ${left === 1 ? 'One more and it is lost.' : `It can take ${left} more.`}`, 4);
     },
     burned(p) {
       if (held === p) { held = null; tension = 0; strain = 0; }
@@ -165,7 +305,19 @@ function setup(kit: Kit): Game {
         longThrows += 1;
         note = 'Long throw! ';
       }
+      if (p.whip) {
+        points = Math.round(points * 1.6);
+        note = `Whip ${note === '' ? 'throw' : 'long throw'}! `;
+      }
       score += points;
+      addCharge(level.charge * p.mass * (p.whip ? 1.5 : 1));
+      if (lesson !== 'done') {
+        lesson = 'done';
+        lessonPiece = null;
+        storm.arm();
+        kit.hud.say(`Burned, and the tug took on fuel. The storm is here: keep its debris off the station.`, 5);
+        return;
+      }
       const left = quota - burned;
       if (left <= 0) {
         phase = 'outro';
@@ -183,6 +335,31 @@ function setup(kit: Kit): Game {
     },
     vented(p) {
       if (p.pos.distanceTo(body.pos) < 45) sound.play('vent');
+    },
+    mineBlast(p, cause) {
+      sound.play('blast');
+      lightUp(p.pos, 0xff50d8, 1200);
+      if (p.pos.distanceTo(camera.position) < 90) flash = Math.max(flash, 0.8);
+      shakeBy(Math.max(0.15, 0.9 - p.pos.distanceTo(body.pos) / 60));
+      const near = p.pos.distanceTo(body.pos);
+      if (near < BLAST_RADIUS + 2 || cause === 'tug') {
+        // The blast throws the tug and its ion pulse drains fuel and shorts the tether.
+        scratch.copy(body.pos).sub(p.pos);
+        if (scratch.lengthSq() < 0.01) scratch.set(0, 1, 0);
+        body.vel.addScaledVector(scratch.normalize(), 16);
+        fuel = Math.max(0, fuel - (cause === 'tug' ? 0.2 : 0.08));
+        if (held) { release(); sound.play('snap'); }
+        grabCool = Math.max(grabCool, 1);
+        hitFlash = Math.max(hitFlash, 0.5);
+      }
+      if (phase !== 'play') return;
+      if (cause === 'tug') {
+        kit.hud.say('Ion blast! It drained fuel. Throw debris into mines instead of touching them.', 4);
+      } else {
+        minesCleared += 1;
+        score += Math.round(150 * pace);
+        kit.hud.say(cause === 'chain' ? 'Chain blast! Another mine went up.' : cause === 'furnace' ? 'The furnace swallowed a mine.' : 'Mine cleared!', 2.2);
+      }
     },
     bump(p, strength) {
       sound.play('bump');
@@ -261,6 +438,8 @@ function setup(kit: Kit): Game {
       cable.visible = false;
     }
     hitFlash = Math.max(0, hitFlash - dt * 1.5);
+    burstPower *= Math.exp(-dt * 5);
+    burstLight.intensity = burstPower < 1 ? 0 : burstPower;
     world.update(dt, clock, body.pos);
     kit.renderer.getDrawingBufferSize(viewSize);
     particles.update(dt, viewSize.y, camera.fov);
@@ -295,13 +474,14 @@ function setup(kit: Kit): Game {
       { label: 'Time', value: clock2(time) },
       { label: 'Debris burned', value: `${burned} of ${quota}` },
       { label: 'Station hits', value: `${hits} of ${MAX_HITS}` },
-      { label: 'Long throws', value: String(longThrows) },
-      { label: 'Tethers snapped', value: String(snaps) },
+      { label: 'Whip throws', value: String(whips) },
+      { label: 'Mines cleared', value: String(minesCleared) },
+      { label: 'Flares fired', value: String(flares) },
     ];
     if (won) {
       kit.end({ won: true, title: 'Lane clear', reason: 'The furnace ate the storm and the supply ship docked safely.', results });
     } else {
-      kit.end({ won: false, title: 'Station lost', reason: `Three hits broke the station with ${quota - burned} pieces still between it and the supply ship.`, results });
+      kit.end({ won: false, title: 'Station lost', reason: `Three hits broke the station with ${quota - burned} pieces still between it and the supply ship (${level.name} storm).`, results });
     }
   };
 
@@ -310,9 +490,10 @@ function setup(kit: Kit): Game {
     camera,
     render,
     start(options: RunOptions) {
-      hard = options.difficulty === 'hard';
-      pace = hard ? 1.25 : 1;
-      quota = hard ? 30 : 24;
+      levelId = levelOf(options.difficulty);
+      level = LEVELS[levelId];
+      pace = level.pace;
+      quota = level.quota;
       body.pos.copy(START);
       body.vel.set(0, 0, 0);
       // Facing the storm, with the station at your back.
@@ -321,21 +502,38 @@ function setup(kit: Kit): Game {
       held = null; rest = 10; tension = 0; strain = 0; grabCool = 0; cableOut = 0; missTime = 0;
       burned = 0; longThrows = 0; snaps = 0; outro = 0; thrustNow = 0;
       dockSaid = false; emptySaid = false; alarmSaidAt = -10; touchedOnce = false; candidate = null;
+      lesson = 'grab'; lessonTime = 0; charge = 0; flash = 0; surge = 0; whips = 0; minesCleared = 0; flares = 0;
+      zapSaid = false; mineSaid = false; whipSaid = false; flareSaidAt = -10; grabs = 0;
+      for (const b of beams) { b.life = 0; b.mesh.visible = false; }
+      burstPower = 0;
       phase = 'play';
       started = true;
       debris.clear();
       particles.clear();
       world.reset();
-      storm.reset(pace);
+      storm.reset(level.storm);
       kit.hud.crosshair(true);
       placeCamera(0, true);
+      spawnLesson();
       const best = Number(kit.store.get(bestKey())) || 0;
-      kit.hud.say(`The storm is coming in ahead. Aim at debris and grapple it.${best > 0 ? ` Best: ${best}.` : ''}`, 6);
+      kit.hud.say(`A piece of scrap is drifting in ahead. Put the crosshair on it.${best > 0 ? ` Best on ${level.name}: ${best}.` : ''}`, 6);
     },
     update(dt: number, input: InputState) {
       time += dt;
       grabCool = Math.max(0, grabCool - dt);
+      lastDevice = input.device;
+      flash = Math.max(0, flash - dt * 2.2);
 
+      // The opening lesson: one piece, no storm, until it burns or time runs out.
+      if (lesson !== 'done') {
+        lessonTime += dt;
+        if (lessonPiece && !lessonPiece.alive) lessonPiece = null;
+        if (!lessonPiece && held === null) { spawnLesson(); lesson = 'grab'; }
+        if (lessonTime > LESSON_LIMIT && !storm.armed) {
+          storm.arm();
+          kit.hud.say('The storm will not wait. Debris is coming in.', 3);
+        }
+      }
       // Look.
       yaw -= input.look.x;
       pitch = Math.max(-1.2, Math.min(1.2, pitch + input.look.y));
@@ -400,8 +598,23 @@ function setup(kit: Kit): Game {
           sound.play('release');
         } else if (grabCool > 0) {
           sound.play('miss');
+        } else if (candidate && candidate.kind === 'mine') {
+          // Ion mines short the tether: a jolt, a fuel drain and a pause before the claw works again.
+          const m = candidate;
+          sound.play('fire');
+          sound.play('zap');
+          missTime = 0.35;
+          grabCool = 1.2;
+          fuel = Math.max(0, fuel - 0.06);
+          shakeBy(0.3);
+          hitFlash = Math.max(hitFlash, 0.3);
+          particles.burst(m.pos.x, m.pos.y, m.pos.z, 40, 10, 0.4, 0.5, 2.4, 0.5, 2.2);
+          particles.burst(clawAt.x, clawAt.y, clawAt.z, 20, 6, 0.3, 0.4, 2.4, 0.5, 2.2);
+          if (!zapSaid) { zapSaid = true; kit.hud.say('The mine shorted the tether. Clear mines by slinging debris into them.', 4.5); }
         } else if (candidate) {
           held = candidate;
+          grabs += 1;
+          if (lesson === 'grab' && held === lessonPiece) lesson = 'deliver';
           held.held = true;
           held.handled = true;
           held.slung = -1;
@@ -413,7 +626,10 @@ function setup(kit: Kit): Game {
           particles.burst(held.pos.x, held.pos.y, held.pos.z, 20, 5, 0.4, 0.4, 0.8, 1.8, 2.4);
           if (!touchedOnce) {
             touchedOnce = true;
-            kit.hud.say(`Latched. Tow it to the furnace, or aim at the furnace and ${hint(input, 'sling')} to throw it.`, 6);
+            kit.hud.say(`Latched. Tow it to the orange furnace marker, or aim at the furnace and ${hint(input, 'sling')} to throw it.`, 6);
+          } else if (!whipSaid && grabs >= 3) {
+            whipSaid = true;
+            kit.hud.say(`Sling while the tension ring is yellow for a whip throw: faster and worth more, but push it red and the tether snaps.`, 6);
           }
         } else {
           sound.play('fire');
@@ -426,14 +642,27 @@ function setup(kit: Kit): Game {
         along.copy(FURNACE).sub(p.pos).normalize();
         if (along.dot(aim) > 0.96) aim.lerp(along, 0.6).normalize();
         const weak = fuel < SLING_COST;
+        const whip = !weak && tension >= WHIP_TENSION;
         fuel = Math.max(0, fuel - SLING_COST);
-        const speed = (SLING_SPEED / Math.sqrt(p.mass)) * (weak ? 0.4 : 1);
+        const speed = (SLING_SPEED / Math.sqrt(p.mass)) * (weak ? 0.4 : 1) * (whip ? WHIP_BOOST : 1);
         p.vel.multiplyScalar(0.3).addScaledVector(aim, speed).addScaledVector(body.vel, 0.3);
-        body.vel.addScaledVector(aim, -2.5 * Math.sqrt(p.mass));
+        body.vel.addScaledVector(aim, -2.5 * Math.sqrt(p.mass) * (whip ? 1.6 : 1));
+        p.whip = whip;
         release();
-        sound.play('sling');
-        shakeBy(0.2);
-        particles.burst(clawAt.x, clawAt.y, clawAt.z, 24, 8, 0.35, 0.5, 0.8, 1.8, 2.4);
+        if (whip) {
+          whips += 1;
+          sound.play('whip');
+          lightUp(clawAt, 0xffd080, 500);
+          shakeBy(0.45);
+          flash = Math.max(flash, 0.35);
+          particles.burst(clawAt.x, clawAt.y, clawAt.z, 60, 16, 0.5, 0.8, 2.6, 2.0, 0.6);
+          particles.burst(p.pos.x, p.pos.y, p.pos.z, 30, 10, 0.5, 0.7, 2.6, 2.0, 0.6);
+          kit.hud.say('Whip throw!', 1.4);
+        } else {
+          sound.play('sling');
+          shakeBy(0.2);
+          particles.burst(clawAt.x, clawAt.y, clawAt.z, 24, 8, 0.35, 0.5, 0.8, 1.8, 2.4);
+        }
       } else if (!held && input.pressed('secondary')) {
         sound.play('miss');
       }
@@ -486,12 +715,29 @@ function setup(kit: Kit): Game {
       }
       if (ds > ARENA) body.vel.addScaledVector(body.pos, (-(ds - ARENA) * 0.6 * dt) / ds);
 
+      // Flare.
+      if (input.pressed('use')) fireFlare();
+
       // The storm and the junk.
-      if (phase === 'play' && storm.update(dt, time)) {
+      const event = phase === 'play' ? storm.update(dt, progress) : null;
+      if (event === 'front') {
         sound.play('front');
         kit.hud.say('Storm front! A cluster of debris is coming in.', 4);
+      } else if (event === 'surge') {
+        sound.play('surge');
+        sound.play('front');
+        shakeBy(0.5);
+        flash = Math.max(flash, 0.5);
+        kit.hud.say(`The heart of the storm! Mines and hulks inbound. Hold the line: ${quota - burned} to go.`, 5);
+      } else if (event === 'mine') {
+        sound.play('mine');
+        if (!mineSaid) {
+          mineSaid = true;
+          kit.hud.say(`Ion mine inbound (pink ring). Do not grapple it: sling debris into it, lure it into the furnace or ${flareHint()} to flare it.`, 7);
+        }
       }
-      world.setStorm(storm.level);
+      surge += ((storm.surging && phase === 'play' ? 1 : 0) - surge) * Math.min(1, dt * 1.5);
+      world.setStorm(Math.max(storm.level, surge));
       debris.update(dt, body, events);
 
       // Warnings for debris about to reach the station.
@@ -501,6 +747,12 @@ function setup(kit: Kit): Game {
         if (p.held) continue;
         const d = p.pos.length();
         const inbound = p.vel.dot(p.pos) < 0;
+        if (p.kind === 'mine') {
+          if (p !== candidate && (p.pos.distanceTo(body.pos) < 90 || (inbound && d < 60))) markers.push({ pos: p.pos, kind: 'mine', label: '', size: p.radius });
+          if (!p.warned && inbound && d < 48) { p.warned = true; sound.play('alarm'); }
+          if (inbound && d < 48) danger = Math.max(danger, 1 - d / 48);
+          continue;
+        }
         if (!(inbound && d < 48) && p !== candidate && p.pos.distanceTo(body.pos) < 150) markers.push({ pos: p.pos, kind: 'debris', label: '', size: p.radius });
         if (inbound && d < 48) {
           danger = Math.max(danger, 1 - d / 48);
@@ -514,7 +766,9 @@ function setup(kit: Kit): Game {
       }
       markers.push({ pos: FURNACE, kind: 'furnace', label: `Furnace ${Math.round(body.pos.distanceTo(FURNACE))} m`, size: 4 });
       if (fromStation > 30) markers.push({ pos: world.station.position, kind: 'station', label: 'Station', size: 8 });
-      if (candidate) markers.push({ pos: candidate.pos, kind: 'target', label: 'Grapple', size: candidate.radius });
+      if (candidate && candidate.kind === 'mine') markers.push({ pos: candidate.pos, kind: 'zap', label: 'Mine: shorts tether', size: candidate.radius });
+      else if (candidate) markers.push({ pos: candidate.pos, kind: 'target', label: 'Grapple', size: candidate.radius });
+      if (lessonPiece && lesson === 'grab' && candidate !== lessonPiece) markers.push({ pos: lessonPiece.pos, kind: 'held', label: 'Grapple this', size: lessonPiece.radius });
       if (held) markers.push({ pos: held.pos, kind: 'held', label: '', size: held.radius });
 
       // Progress never goes down.
@@ -529,17 +783,31 @@ function setup(kit: Kit): Game {
         storm: storm.level, danger, furnace: Math.max(0, 1 - body.pos.distanceTo(FURNACE) / 40),
       });
 
+      // Beams fade.
+      for (const b of beams) {
+        if (b.life <= 0) continue;
+        b.life = Math.max(0, b.life - dt * 1.8);
+        b.material.opacity = b.life;
+        b.mesh.scale.x = b.mesh.scale.z = 0.4 + b.life * 1.6;
+        if (b.life <= 0) b.mesh.visible = false;
+      }
+
       const hud = kit.hud;
       if (phase === 'outro') hud.objective('The supply ship is docking');
+      else if (lesson === 'grab') hud.objective(`Aim at the marked scrap and ${hint(input, 'grab')} to grapple it`);
+      else if (lesson === 'deliver') hud.objective(held ? `Tow it into the furnace glow, or aim at the furnace and ${hint(input, 'sling')}` : `Grapple the scrap again and take it to the furnace`);
+      else if (storm.surging) hud.objective(`Heart of the storm: burn ${quota - burned} more to clear the lane`);
       else hud.objective(`Burn debris in the furnace to clear the lane: ${burned} of ${quota}`);
       hud.meter('hull', 'Station hull', 1 - hits / MAX_HITS);
-      hud.meter('fuel', 'Fuel', fuel);
-      hud.meter('tether', 'Tether', held ? Math.min(1, tension) : null);
+      hud.meter('fuel', fuel <= 0 ? 'Fuel empty' : 'Fuel', fuel);
+      hud.meter('flare', charge >= 1 ? 'Flare ready' : 'Flare charge', charge);
+      hud.meter('tether', held ? (tension >= WHIP_TENSION && tension < 1 ? 'Tether: whip' : tension >= 1 ? 'Tether: snapping' : 'Tether') : 'Tether', held ? Math.min(1, tension) : null);
       hud.counter('burned', 'Burned', `${burned} / ${quota}`);
-      hud.counter('storm', 'Storm', `Front ${storm.stage}`);
+      hud.counter('storm', 'Storm', !storm.armed ? 'Gathering' : storm.surging ? 'Heart' : `Front ${storm.stage}`);
       hud.counter('score', 'Score', String(Math.floor(score)));
       drawOverlay(hud.canvas, hud.layout(), {
         camera, markers, tension: held ? tension : -1, strain, hit: hitFlash, hull: 1 - hits / MAX_HITS,
+        charge, flash, surge,
         reducedMotion: kit.reducedMotion, time: clock,
       });
 
@@ -583,6 +851,10 @@ function setup(kit: Kit): Game {
           towedMass: held ? held.mass : 0,
           stationHitsLeft: MAX_HITS - hits,
           debrisQuota: quota,
+          flareCharge: Math.round(charge * 100) / 100,
+          minesCleared,
+          whipThrows: whips,
+          stormLevel: Math.round(storm.level * 100) / 100,
         },
       };
     },
@@ -597,11 +869,11 @@ function setup(kit: Kit): Game {
 export const gameDefinition: GameDefinition = {
   title: 'TOW',
   tagline: 'Grapple the junk. Feed the furnace. Save the station.',
-  briefing: 'A debris storm is drifting into the station\'s orbit. Fly the tug, grapple the tumbling junk and sling it into the furnace satellite. Burn enough to clear the lane for the supply ship; three hits and the station is lost.',
+  briefing: 'A debris storm is drifting into the station\'s orbit. Fly the tug, grapple the tumbling junk and sling it into the furnace satellite; every burn refuels you and charges the furnace flare. Burn enough to clear the lane for the supply ship; three hits and the station is lost.',
   theme: { accent: '#ff9a3c', ink: '#eef3fa', surface: '#070b16' },
-  actions: { primary: 'Grapple', secondary: 'Sling', jump: 'Reel in', dash: 'Boost' },
+  actions: { primary: 'Grapple', secondary: 'Sling', jump: 'Reel in', dash: 'Boost', use: 'Flare' },
   options: [
-    { id: 'difficulty', label: 'Storm', choices: [{ id: 'standard', label: 'Standard' }, { id: 'hard', label: 'Severe' }] },
+    { id: 'difficulty', label: 'Storm', choices: [{ id: 'standard', label: 'Rough' }, { id: 'calm', label: 'Calm' }, { id: 'severe', label: 'Wild' }] },
   ],
   setup,
 };
