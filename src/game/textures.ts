@@ -228,3 +228,95 @@ export function glowTexture(kit: Kit): THREE.CanvasTexture {
   ctx.fillRect(0, 0, size, size);
   return finish(canvas);
 }
+
+/** The deep sky: a faint violet and teal nebula band with a dusty lane, wrapped around everything. */
+export function nebulaTexture(kit: Kit): THREE.CanvasTexture {
+  const w = kit.quality === 'low' ? 512 : 1024;
+  const h = w / 2;
+  const canvas = kit.canvas2d(w, h);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return finish(canvas);
+  const gas = [makeNoise(41, 4), makeNoise(42, 8), makeNoise(43, 16), makeNoise(44, 32), makeNoise(45, 64)];
+  const tint = [makeNoise(51, 3), makeNoise(52, 6)];
+  const img = ctx.createImageData(w, h);
+  for (let y = 0; y < h; y += 1) {
+    const v = y / h;
+    for (let x = 0; x < w; x += 1) {
+      const u = x / w;
+      const o = (y * w + x) * 4;
+      // The band wanders across the sky like a galaxy's plane.
+      const bandCentre = 0.42 + Math.sin(u * Math.PI * 2) * 0.12;
+      const band = Math.exp(-Math.pow((v - bandCentre) / 0.16, 2));
+      const g = fbm(gas, u, v);
+      const cloud = Math.max(0, g - 0.38) * 2.4 * (0.25 + band);
+      const mix = fbm(tint, u, v);
+      const dust = Math.max(0, fbm(gas, u + 0.5, v) - 0.55) * 3 * band;
+      const k = Math.max(0, cloud - dust * 0.8);
+      img.data[o] = Math.min(255, 5 + k * (70 + mix * 80));
+      img.data[o + 1] = Math.min(255, 5 + k * (30 + (1 - mix) * 70));
+      img.data[o + 2] = Math.min(255, 12 + k * (110 + (1 - mix) * 40));
+      img.data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return finish(canvas);
+}
+
+/** A ragged, soft puff of grit for the storm's clouds. White, tinted by the material. */
+export function puffTexture(kit: Kit, seed: number): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = kit.canvas2d(size, size);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return finish(canvas);
+  const layers = [makeNoise(seed, 4), makeNoise(seed + 1, 8), makeNoise(seed + 2, 16)];
+  const img = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dx = x / size - 0.5;
+      const dy = y / size - 0.5;
+      const r = Math.sqrt(dx * dx + dy * dy) * 2;
+      const n = fbm(layers, x / size, y / size);
+      // Fades to nothing well inside the square, so no sprite edge ever shows.
+      const fall = Math.max(0, 1 - r / 0.95);
+      const a = fall * fall * Math.max(0, n * 2 - 0.45) * 1.4;
+      const o = (y * size + x) * 4;
+      img.data[o] = 255; img.data[o + 1] = 255; img.data[o + 2] = 255;
+      img.data[o + 3] = Math.min(255, a * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return finish(canvas);
+}
+
+/** A propellant tank's paint: off-white with a stencil band, hazard tags and scorching. */
+export function tankTexture(kit: Kit): THREE.CanvasTexture {
+  const w = 256;
+  const h = 128;
+  const canvas = kit.canvas2d(w, h);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return finish(canvas);
+  const rand = seeded(61);
+  ctx.fillStyle = '#e6e1d6';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#2c3b66';
+  ctx.fillRect(0, 50, w, 22);
+  ctx.fillStyle = '#e6e1d6';
+  for (let i = 0; i < 8; i += 1) ctx.fillRect(14 + i * 30, 56, 14 + (i % 3) * 4, 10);
+  ctx.fillStyle = '#ff6a1f';
+  for (let i = 0; i < 4; i += 1) {
+    const cx = 32 + i * 64;
+    ctx.beginPath();
+    ctx.moveTo(cx, 16);
+    ctx.lineTo(cx + 12, 38);
+    ctx.lineTo(cx - 12, 38);
+    ctx.closePath();
+    ctx.fill();
+  }
+  for (let i = 0; i < 60; i += 1) {
+    ctx.fillStyle = `rgba(40, 30, 24, ${(0.05 + rand() * 0.2).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.ellipse(rand() * w, rand() * h, 2 + rand() * 14, 1 + rand() * 6, rand() * Math.PI, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return finish(canvas, true, true);
+}

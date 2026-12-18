@@ -11,7 +11,7 @@
 import * as THREE from 'three';
 import type { Kit } from '../platform/kit/types';
 import type { Particles } from './particles';
-import { glowTexture, scrapTexture, seeded, solarTexture } from './textures';
+import { glowTexture, hazardTexture, plateTexture, scrapTexture, seeded, solarTexture, tankTexture } from './textures';
 import { ARENA, FURNACE, FURNACE_CAPTURE, FURNACE_WELL, STATION_RADIUS } from './world';
 
 export type Kind = 'scrap' | 'panel' | 'hulk' | 'tank' | 'mine';
@@ -97,9 +97,9 @@ export function createDebris(kit: Kit, scene: THREE.Scene, particles: Particles)
   const rustA = new THREE.MeshStandardMaterial({ map: scrapTexture(kit, 5), metalness: 0.6, roughness: 0.6, flatShading: true });
   const rustB = new THREE.MeshStandardMaterial({ map: scrapTexture(kit, 8), color: 0xb0a89c, metalness: 0.7, roughness: 0.5, flatShading: true });
   const cells = new THREE.MeshStandardMaterial({ map: solarTexture(kit), metalness: 0.4, roughness: 0.35, side: THREE.DoubleSide });
-  const tankPaint = new THREE.MeshStandardMaterial({ color: 0xe8e4da, metalness: 0.3, roughness: 0.5 });
-  const warnPaint = new THREE.MeshStandardMaterial({ color: 0xff5a1f, emissive: new THREE.Color(0xff3a10), emissiveIntensity: 0.6, metalness: 0.3, roughness: 0.5 });
-  const mineShell = new THREE.MeshStandardMaterial({ color: 0x2a2f3a, metalness: 0.85, roughness: 0.35, flatShading: true });
+  const tankPaint = new THREE.MeshStandardMaterial({ map: tankTexture(kit), metalness: 0.3, roughness: 0.5 });
+  const warnPaint = new THREE.MeshStandardMaterial({ map: hazardTexture(kit), color: 0xffc090, emissive: new THREE.Color(0xff3a10), emissiveIntensity: 0.35, metalness: 0.3, roughness: 0.5 });
+  const mineShell = new THREE.MeshStandardMaterial({ map: plateTexture(kit, 13), color: 0x434a58, metalness: 0.85, roughness: 0.35, flatShading: true });
   const mineGlow = new THREE.MeshStandardMaterial({ color: 0xff4fd8, emissive: new THREE.Color(0xff3ad0), emissiveIntensity: 1.6, metalness: 0.2, roughness: 0.4 });
   let pulseClock = 0;
 

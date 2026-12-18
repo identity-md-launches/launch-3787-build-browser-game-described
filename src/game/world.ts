@@ -4,7 +4,7 @@
 // glitters in the distance ahead.
 import * as THREE from 'three';
 import type { Kit } from '../platform/kit/types';
-import { glowTexture, hazardTexture, planetTextures, plateTexture, seeded, solarTexture } from './textures';
+import { glowTexture, hazardTexture, nebulaTexture, planetTextures, plateTexture, puffTexture, seeded, solarTexture } from './textures';
 
 export const STATION_RADIUS = 7.5;
 export const FURNACE = new THREE.Vector3(48, 6, 18);
@@ -111,7 +111,16 @@ export function buildWorld(kit: Kit, scene: THREE.Scene): World {
   starGeometry.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
   starGeometry.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
   const stars = new THREE.Points(starGeometry, new THREE.PointsMaterial({ size: 1.6, sizeAttenuation: false, vertexColors: true, depthWrite: false }));
+  stars.renderOrder = -1;
   scene.add(stars);
+  // The nebula behind the stars: one inside-out sphere, drawn first and never in front of anything.
+  const nebula = new THREE.Mesh(
+    new THREE.SphereGeometry(2800, 48, 24),
+    new THREE.MeshBasicMaterial({ map: nebulaTexture(kit), side: THREE.BackSide, depthWrite: false, fog: false }),
+  );
+  nebula.renderOrder = -2;
+  nebula.rotation.set(0.35, 0.8, 0.1);
+  scene.add(nebula);
 
   const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow, color: 0xfff0d0, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
   sunSprite.position.copy(sun.position).normalize().multiplyScalar(2000);
@@ -322,6 +331,49 @@ export function buildWorld(kit: Kit, scene: THREE.Scene): World {
   scene.add(haze);
   let storm = 0;
 
+  // ---- the storm wall: towering clouds of grit out where the debris comes from.
+  // They thicken and creep closer as the storm builds, and ion lightning flickers
+  // inside them (held still for reduced motion).
+  const puffs = [puffTexture(kit, 71), puffTexture(kit, 81), puffTexture(kit, 91)];
+  interface Cloud { sprite: THREE.Sprite; material: THREE.SpriteMaterial; base: THREE.Vector3; spin: number; size: number; tint: THREE.Color }
+  const clouds: Cloud[] = [];
+  const cloudCount = kit.quality === 'low' ? 10 : 18;
+  for (let i = 0; i < cloudCount; i += 1) {
+    // Dusty rust and ion violet.
+    const tint = new THREE.Color().setHSL(rand() < 0.6 ? 0.06 + rand() * 0.04 : 0.74 + rand() * 0.06, 0.3 + rand() * 0.2, 0.3 + rand() * 0.12);
+    const material = new THREE.SpriteMaterial({ map: puffs[i % puffs.length], color: tint, transparent: true, depthWrite: false, opacity: 0, rotation: rand() * Math.PI * 2 });
+    const sprite = new THREE.Sprite(material);
+    const base = new THREE.Vector3((rand() - 0.5) * 520, (rand() - 0.5) * 120 + 10, STORM_Z + 140 + rand() * 220);
+    const size = 120 + rand() * 160;
+    sprite.position.copy(base);
+    sprite.scale.setScalar(size);
+    scene.add(sprite);
+    clouds.push({ sprite, material, base, spin: (rand() - 0.5) * 0.02, size, tint });
+  }
+  let bolt = 0;
+  let boltIn = 3;
+  let boltCloud = 0;
+
+  // ---- grit around the tug: tiny motes that slide past and show how fast you move ----
+  const moteCount = kit.quality === 'low' ? 300 : kit.quality === 'medium' ? 700 : 1100;
+  const moteBox = 70;
+  const motePositions = new Float32Array(moteCount * 3);
+  for (let i = 0; i < moteCount * 3; i += 1) motePositions[i] = (rand() - 0.5) * moteBox;
+  const moteGeometry = new THREE.BufferGeometry();
+  const moteAttr = new THREE.BufferAttribute(motePositions, 3).setUsage(THREE.DynamicDrawUsage);
+  moteGeometry.setAttribute('position', moteAttr);
+  const moteMaterial = new THREE.PointsMaterial({ size: 0.22, color: 0xd8c8b0, map: glow, transparent: true, opacity: 0.5, depthWrite: false, blending: THREE.AdditiveBlending });
+  const motes = new THREE.Points(moteGeometry, moteMaterial);
+  motes.frustumCulled = false;
+  scene.add(motes);
+  const wrap = (v: number, centre: number): number => {
+    const half = moteBox / 2;
+    let d = v - centre;
+    if (d > half) d -= moteBox;
+    else if (d < -half) d += moteBox;
+    return centre + d;
+  };
+
   let hitFlash = 0;
   let hitsTaken = 0;
   let flare = 0;
@@ -374,6 +426,34 @@ export function buildWorld(kit: Kit, scene: THREE.Scene): World {
       }
       hazeAttr.needsUpdate = true;
       hazeMaterial.opacity = 0.25 + storm * 0.5;
+      // The storm wall: closer and thicker as the storm builds; lightning in its belly.
+      boltIn -= dt;
+      if (boltIn <= 0) {
+        boltIn = (kit.reducedMotion ? 6 : 1.2) + Math.random() * (5 - storm * 3.5);
+        boltCloud = Math.floor(Math.random() * clouds.length);
+        bolt = kit.reducedMotion ? 0.35 : 1;
+      }
+      bolt = Math.max(0, bolt - dt * (kit.reducedMotion ? 1.5 : 5));
+      const flicker = kit.reducedMotion ? bolt : bolt * (0.6 + Math.random() * 0.4);
+      for (let i = 0; i < clouds.length; i += 1) {
+        const c = clouds[i];
+        c.material.rotation += c.spin * dt;
+        c.sprite.position.set(c.base.x + Math.sin(time * 0.05 + i) * 8, c.base.y + Math.cos(time * 0.04 + i * 2) * 5, c.base.z - storm * 90);
+        c.sprite.scale.setScalar(c.size * (0.85 + storm * 0.35));
+        c.material.opacity = 0.22 + storm * 0.5;
+        const lit = i === boltCloud ? flicker : 0;
+        c.material.color.copy(c.tint).multiplyScalar(1 + lit * 3.5);
+      }
+      // Grit around the tug, blown toward the station by the storm.
+      const wind = (1 + storm * 5) * dt;
+      for (let i = 0; i < moteCount; i += 1) {
+        const k = i * 3;
+        motePositions[k] = wrap(motePositions[k] + Math.sin(i) * 0.3 * dt, focus.x);
+        motePositions[k + 1] = wrap(motePositions[k + 1] + Math.cos(i * 1.7) * 0.2 * dt, focus.y);
+        motePositions[k + 2] = wrap(motePositions[k + 2] - wind * (0.6 + (i % 5) * 0.15), focus.z);
+      }
+      moteAttr.needsUpdate = true;
+      moteMaterial.opacity = 0.35 + storm * 0.4;
       sunSprite.material.opacity = 0.9;
     },
   };

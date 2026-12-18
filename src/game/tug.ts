@@ -19,7 +19,7 @@ export function buildTug(kit: Kit): Tug {
   const plate = plateTexture(kit, 9);
   const body = new THREE.MeshStandardMaterial({ map: plate, color: 0xf0f2f5, metalness: 0.5, roughness: 0.4 });
   const trim = new THREE.MeshStandardMaterial({ map: hazardTexture(kit), metalness: 0.4, roughness: 0.5 });
-  const dark = new THREE.MeshStandardMaterial({ color: 0x2a2e36, metalness: 0.8, roughness: 0.35 });
+  const dark = new THREE.MeshStandardMaterial({ map: plateTexture(kit, 4), color: 0x3c414b, metalness: 0.8, roughness: 0.35 });
   const glass = new THREE.MeshStandardMaterial({ color: 0x9fe6ff, emissive: new THREE.Color(0x2a8cc8), emissiveIntensity: 0.9, metalness: 0.2, roughness: 0.1 });
   const add = (geometry: THREE.BufferGeometry, material: THREE.Material, x: number, y: number, z: number): THREE.Mesh => {
     const mesh = new THREE.Mesh(geometry, material);

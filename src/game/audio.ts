@@ -1,6 +1,7 @@
 // Every sound in TOW, made from oscillators and noise and sent to the kit's
-// output: the station's hum and a slow orbital pad, the storm's hiss, the
-// tug's thrusters, the tether's creak under strain, and each effect.
+// output: the station's hum, a music bed (pad chords, bass, an arpeggio that
+// fills in as the storm builds, a tick and a heartbeat kick under danger), the
+// storm's hiss, the tug's thrusters, the tether's creak under strain, and each effect.
 import type { Kit } from '../platform/kit/types';
 
 export type SoundName = 'fire' | 'latch' | 'miss' | 'release' | 'sling' | 'burn' | 'impact' | 'bump' | 'snap' | 'alarm' | 'front' | 'boost' | 'vent' | 'refuel' | 'empty' | 'win' | 'lose' | 'zap' | 'blast' | 'whip' | 'flare' | 'charged' | 'surge' | 'mine';
@@ -28,6 +29,10 @@ const A = 110;
 const note = (n: number): number => A * Math.pow(2, n / 12);
 // Slow open chords: suspended, spacey, never settling.
 const CHORDS: number[][] = [[0, 7, 14, 19], [-4, 3, 10, 15], [-2, 5, 12, 17], [-5, 2, 9, 14]];
+/** Which chord voice each arpeggio step plays. */
+const ARP = [0, 1, 2, 3, 2, 1, 3, 2];
+/** One step of the music bed: an eighth note at 84 beats a minute. */
+const STEP = 60 / 84 / 2;
 
 export function createSound(kit: Kit): Sound {
   const { ctx, out } = kit.audio;
@@ -147,8 +152,9 @@ export function createSound(kit: Kit): Sound {
     o.start();
     voices.push(o);
   }
-  let chord = 0;
-  let chordIn = 0;
+  let chord = CHORDS.length - 1;
+  let step = 0;
+  let nextStep = 0;
 
   const env = (node: GainNode, peak: number, attack: number, decay: number, at = ctx.currentTime): void => {
     node.gain.setValueAtTime(0.0001, at);
@@ -245,11 +251,29 @@ export function createSound(kit: Kit): Sound {
       glide(throbDepth.gain, s.danger * 0.1, 0.2);
       glide(humGain.gain, 0.045 + s.danger * 0.03, 0.4);
       glide(padFilter.frequency, 700 + s.storm * 900, 1);
-      chordIn -= dt;
-      if (chordIn <= 0) {
-        chordIn = 7;
-        chord = (chord + 1) % CHORDS.length;
-        voices.forEach((v, i) => v.frequency.setTargetAtTime(note(CHORDS[chord][i]), now, 1.2));
+      // The music bed, scheduled a little ahead of the audio clock. A bar is 16 steps;
+      // the chord moves at each bar. Calm: bass and a sparse arpeggio. As the storm
+      // builds the arpeggio fills in and a ticking pulse joins; debris closing on the
+      // station adds a heartbeat kick.
+      if (nextStep < now - 0.1) nextStep = now + 0.05;
+      while (nextStep < now + 0.2) {
+        const at = nextStep;
+        const k = step % 16;
+        if (k === 0) {
+          chord = (chord + 1) % CHORDS.length;
+          voices.forEach((v, i) => v.frequency.setTargetAtTime(note(CHORDS[chord][i]), at, 1.2));
+        }
+        const c = CHORDS[chord];
+        if (k === 0 || k === 6 || k === 10) tone('triangle', note(c[0] - 12), note(c[0] - 12), 0.09 + s.storm * 0.05, 0.02, k === 0 ? 1.4 : 0.6, at, false);
+        const dense = s.storm > 0.35;
+        if (dense || k % 2 === 0) {
+          const n = c[ARP[k % ARP.length]] + (k >= 8 ? 12 : 0) + 12;
+          tone('triangle', note(n), note(n), 0.014 + s.storm * 0.03, 0.005, 0.32, at, true);
+        }
+        if (s.storm > 0.55 && k % 2 === 1) noise('highpass', 7000, 5000, 0.015 + s.storm * 0.02, 0.002, 0.05, 1, at);
+        if (s.danger > 0.25 && k % 4 === 0) tone('sine', 130, 38, 0.1 + s.danger * 0.25, 0.004, 0.28, at, false);
+        step += 1;
+        nextStep += STEP;
       }
     },
   };

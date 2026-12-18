@@ -69,6 +69,8 @@ const LEVELS: Record<LevelId, Level> = {
 const levelOf = (id: string | undefined): LevelId => (id === 'calm' ? 'calm' : id === 'severe' || id === 'hard' ? 'severe' : 'standard');
 
 const UP = new THREE.Vector3(0, 1, 0);
+/** Where the station's wounds open, one per hit: the habitat ring, a solar wing root, the dish mast. */
+const DAMAGE_AT = [new THREE.Vector3(4.6, 4.8, 1), new THREE.Vector3(-8.5, 0.3, -3), new THREE.Vector3(0.4, 6, -5)];
 
 type Phase = 'play' | 'outro' | 'over';
 type Lesson = 'grab' | 'deliver' | 'done';
@@ -82,6 +84,8 @@ function setup(kit: Kit): Game {
 
   const world = buildWorld(kit, scene);
   const particles = createParticles(kit.quality === 'low' ? 900 : 2400);
+  /** How much ambient particle work the quality setting allows. */
+  const detail = kit.quality === 'low' ? 0.4 : kit.quality === 'medium' ? 0.75 : 1;
   scene.add(particles.points);
   const debris = createDebris(kit, scene, particles);
   const storm = createStorm(debris);
@@ -436,6 +440,32 @@ function setup(kit: Kit): Game {
       cableMaterial.color.setRGB(0.55 + t * 1.6, 0.9 - t * 0.5, 1.0 - t * 0.8);
     } else {
       cable.visible = false;
+    }
+    // Each hit the station has taken bleeds sparks and vapour; the furnace sheds embers.
+    for (let h = 0; h < Math.min(hits, DAMAGE_AT.length); h += 1) {
+      const at = DAMAGE_AT[h];
+      if (Math.random() < dt * 16 * detail) {
+        particles.emit({
+          x: at.x, y: at.y, z: at.z,
+          vx: at.x * 0.4 + (Math.random() - 0.5) * 3, vy: at.y * 0.4 + (Math.random() - 0.5) * 3, vz: at.z * 0.4 + (Math.random() - 0.5) * 3,
+          life: 0.4 + Math.random() * 0.5, size: 0.22, r: 2.6, g: 1.4, b: 0.4, drag: 0.5,
+        });
+      }
+      if (Math.random() < dt * 8 * detail) {
+        particles.emit({
+          x: at.x, y: at.y, z: at.z,
+          vx: at.x * 0.25 + (Math.random() - 0.5), vy: at.y * 0.25 + (Math.random() - 0.5), vz: at.z * 0.25 + (Math.random() - 0.5),
+          life: 1.6 + Math.random(), size: 1.3, r: 0.22, g: 0.24, b: 0.28, drag: 0.6,
+        });
+      }
+    }
+    if (Math.random() < dt * 22 * detail) {
+      scratch.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+      particles.emit({
+        x: FURNACE.x + scratch.x * 3.4, y: FURNACE.y + scratch.y * 3.4, z: FURNACE.z + scratch.z * 3.4,
+        vx: scratch.x * 2.5, vy: scratch.y * 2.5 + 0.8, vz: scratch.z * 2.5,
+        life: 1.2 + Math.random() * 1.4, size: 0.3, r: 2.4, g: 0.9, b: 0.2, drag: 0.3,
+      });
     }
     hitFlash = Math.max(0, hitFlash - dt * 1.5);
     burstPower *= Math.exp(-dt * 5);
